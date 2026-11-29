@@ -26,12 +26,20 @@ from resova.db.models import (
     TelegramUserStatus,
 )
 from resova.db.repositories import TelegramUserRepository
-from resova.services.proposal_access import create_proposal_access_token
+from resova.services.notifications import (
+    notify_proposal_created,
+    resolve_active_telegram_recipients,
+)
 from resova.services.technical_proposal import TechnicalProposalService
 from resova.telegram.bot import TelegramNotifier
-from resova.utils.errors import AIError, TelegramError
+from resova.utils.errors import AIError
 
 logger = logging.getLogger(__name__)
+
+
+def _get_proposal_recipients(session: Session, settings: Settings) -> list[int]:
+    """Return active Telegram chat IDs for proposal notifications."""
+    return [u.telegram_chat_id for u in resolve_active_telegram_recipients(session, settings)]
 
 
 def resolve_auto_proposal_owner(
@@ -196,49 +204,29 @@ def process_next_pending_job(
                 "error": err_msg,
             }
 
-        # Notify owner via Telegram AFTER draft is committed
+        # Notify all authorized recipients via Telegram AFTER draft is committed.
+        # Uses the centralized notification service so every active TelegramUser
+        # receives the proposal notification with their own access token and
+        # persistent per-recipient delivery tracking.
         telegram_notified = False
-        owner = session.query(TelegramUser).filter_by(id=owner_user_id).first()
         project = session.query(Project).filter_by(id=project_id).first()
-        chat_id = owner.telegram_chat_id if owner is not None else None
 
         if (
-            chat_id is not None
-            and chat_id > 0
-            and settings.enable_telegram
+            settings.enable_telegram
             and settings.telegram_bot_token is not None
             and not job.telegram_notified
         ):
-            base_url = settings.public_base_url.rstrip("/")
-            raw_token, _ = create_proposal_access_token(
+            notify_res = notify_proposal_created(
                 session,
-                proposal_id=draft.id,
-                owner_user_id=owner_user_id,
-                settings=settings,
+                settings,
+                draft=draft,
+                project=project,
+                notifier=notifier,
             )
-            session.commit()
-            proposal_url = f"{base_url}/proposal-access/{raw_token}"
-            project_title = project.title if project else f"مشروع #{project_id}"
-            proposal_title = draft.title or f"عرض فني v{draft.version}"
-            try:
-                tg = notifier or TelegramNotifier(settings)
-                tg.send_proposal_created_notification(
-                    chat_id=chat_id,
-                    draft_id=draft.id,
-                    project_title=project_title,
-                    proposal_title=proposal_title,
-                    proposal_url=proposal_url,
-                )
+            if notify_res.get("telegram_notified"):
                 job.telegram_notified = True
-                session.commit()
                 telegram_notified = True
-            except (TelegramError, Exception) as exc:
-                logger.warning(
-                    "AutoProposal job %d saved draft %d but Telegram notification failed: %s",
-                    job_id,
-                    draft.id,
-                    exc,
-                )
+                session.commit()
 
         return {
             "job_id": job_id,

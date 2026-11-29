@@ -33,7 +33,6 @@ from resova.db.repositories import TelegramUserRepository
 from resova.db.session import create_session_factory
 from resova.services.pdf_exporter import export_proposal_pdf
 from resova.services.proposal_access import (
-    create_proposal_access_token,
     proposal_access_rate_limiter,
     verify_proposal_access_token,
 )
@@ -45,7 +44,7 @@ from resova.services.technical_proposal import (
     UserProfessionalProfileData,
 )
 from resova.telegram.bot import TelegramNotifier
-from resova.utils.errors import AIError, TelegramError
+from resova.utils.errors import AIError
 
 logger = logging.getLogger(__name__)
 
@@ -375,42 +374,25 @@ def api_generate_technical_proposal(
     telegram_notified = False
     telegram_warning: str | None = None
 
-    chat_id = current_user.telegram_chat_id
-    if not chat_id or chat_id <= 0:
-        telegram_warning = "لم يتم إرسال إشعار Telegram لعدم وجود ربط مع حساب Telegram."
-    elif not settings.enable_telegram or settings.telegram_bot_token is None:
+    if not settings.enable_telegram or settings.telegram_bot_token is None:
         telegram_warning = "تم حفظ المسودة بنجاح، وإشعارات Telegram غير مفعّلة حاليًا."
     else:
+        from resova.services.notifications import notify_proposal_created
+
         project = db.query(Project).filter_by(id=draft.project_id).first()
-        project_title = project.title if project else f"مشروع #{draft.project_id}"
-        proposal_title = draft.title or f"عرض فني v{draft.version}"
-        base_url = settings.public_base_url.rstrip("/")
-        raw_token, _ = create_proposal_access_token(
+        notify_res = notify_proposal_created(
             db,
-            proposal_id=draft.id,
-            owner_user_id=current_user.id,
-            settings=settings,
+            settings,
+            draft=draft,
+            project=project,
+            notifier=TelegramNotifier(settings),
         )
-        db.commit()
-        proposal_url = f"{base_url}/proposal-access/{raw_token}"
-        try:
-            notifier = TelegramNotifier(settings)
-            notifier.send_proposal_created_notification(
-                chat_id=chat_id,
-                draft_id=draft.id,
-                project_title=project_title,
-                proposal_title=proposal_title,
-                proposal_url=proposal_url,
-            )
-            telegram_notified = True
-        except (TelegramError, Exception) as exc:
-            logger.warning(
-                "Proposal %d saved but Telegram notification failed for user %d: %s",
-                draft.id,
-                current_user.id,
-                exc,
-            )
-            telegram_warning = "تم حفظ المسودة بنجاح، لكن تعذر إرسال إشعار Telegram حاليًا."
+        telegram_notified = bool(notify_res.get("telegram_notified"))
+        if not telegram_notified:
+            if notify_res.get("reason") == "no_active_recipients":
+                telegram_warning = "لم يتم إرسال إشعار Telegram لعدم وجود مستلمين مفعّلين."
+            else:
+                telegram_warning = "تم حفظ المسودة بنجاح، لكن تعذر إرسال إشعار Telegram حاليًا."
 
     result = _serialize_draft(draft, svc)
     result["telegram_notified"] = telegram_notified
@@ -1038,6 +1020,23 @@ def proposal_direct_access(
         return resp
 
     record, draft, user = verified
+    logged_in_user = _try_get_dashboard_user(request, db)
+    if logged_in_user is not None and logged_in_user.id != user.id:
+        resp = _page_shell(
+            "غير مصرح",
+            """
+            <div class="card" style="max-width:520px; margin:48px auto;">
+              <h2>غير مصرح بالوصول</h2>
+              <p style="color:var(--muted);">
+                هذا الرابط مخصص لمستلم آخر ولا يمكن فتحه من حساب مختلف.
+              </p>
+            </div>
+            """,
+        )
+        resp.status_code = status.HTTP_403_FORBIDDEN
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
     db.commit()
 
     settings: Settings = request.app.state.settings

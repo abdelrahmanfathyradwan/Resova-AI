@@ -324,9 +324,9 @@ def test_notifications_use_direct_proposal_access_urls(
     )
     assert gen_res.status_code == 201
     assert gen_res.json()["telegram_notified"] is True
-    assert len(sent_urls) == 1
-    assert "/proposal-access/" in sent_urls[0]
-    assert "/dashboard/proposals/" not in sent_urls[0]
+    assert len(sent_urls) == 2
+    assert all("/proposal-access/" in u for u in sent_urls)
+    assert all("/dashboard/proposals/" not in u for u in sent_urls)
 
     # 2. AutoProposal sends /proposal-access/<token>
     orig_gen = TechnicalProposalService.generate_technical_proposal
@@ -357,3 +357,96 @@ def test_notifications_use_direct_proposal_access_urls(
     # Verify tokens exist in DB as hashes
     with factory() as s:
         assert s.query(ProposalAccessToken).count() >= 2
+
+
+def test_client_can_open_owners_proposal_with_own_token_and_stays_isolated(
+    access_env: tuple[TestClient, sessionmaker[Session], Settings],
+) -> None:
+    """Authorized client (u2) can open u1's draft via own token, but cannot see other drafts."""
+    client, factory, settings = access_env
+    _, u2, d1_id, d2_id, d3_id = _seed_user_and_two_proposals(factory, settings)
+
+    with factory() as s:
+        client_token, _ = create_proposal_access_token(
+            s, proposal_id=d1_id, owner_user_id=u2.id, settings=settings
+        )
+        s.commit()
+
+    # Client opens their own link without logging in
+    res = client.get(f"/proposal-access/{client_token}", follow_redirects=True)
+    assert res.status_code == 200
+    assert "محرر العرض الفني" in res.text
+    assert "تسجيل الدخول إلى لوحة تحكم Resova" not in res.text
+
+    # Client can export PDF for the bound proposal
+    pdf_res = client.get(f"/api/proposals/{d1_id}/pdf")
+    assert pdf_res.status_code == 200
+    assert pdf_res.content.startswith(b"%PDF-")
+
+    # Client CANNOT access other proposals (even u1's d2 or u2's own d3 via scoped session)
+    assert client.get(f"/dashboard/proposals/{d2_id}", follow_redirects=False).status_code == 403
+    assert client.get(f"/api/proposals/{d2_id}").status_code == 403
+    assert client.get(f"/dashboard/proposals/{d3_id}", follow_redirects=False).status_code == 403
+
+    # Client CANNOT access general dashboard or project proposal lists
+    dash_res = client.get("/dashboard", follow_redirects=False)
+    assert dash_res.status_code == 303
+    assert dash_res.headers["location"] == "/dashboard/login"
+
+
+def test_different_logged_in_user_cannot_redeem_another_users_token(
+    access_env: tuple[TestClient, sessionmaker[Session], Settings],
+) -> None:
+    """If user3 is logged in, opening user2's access token must be rejected with 403."""
+    client, factory, settings = access_env
+    _, u2, d1_id, _, _ = _seed_user_and_two_proposals(factory, settings)
+
+    with factory() as s:
+        u3 = TelegramUser(
+            telegram_chat_id=990003,
+            username="user3",
+            first_name="مستخدم ثالث",
+            role=TelegramUserRole.user,
+            status=TelegramUserStatus.active,
+        )
+        s.add(u3)
+        s.flush()
+        u2_token, _ = create_proposal_access_token(
+            s, proposal_id=d1_id, owner_user_id=u2.id, settings=settings
+        )
+        s.commit()
+        u3_chat_id = u3.telegram_chat_id
+
+    code3 = compute_access_code(u3_chat_id, settings)
+    login_res = client.post(
+        "/dashboard/login",
+        data={"chat_id": str(u3_chat_id), "access_code": code3},
+        follow_redirects=False,
+    )
+    assert login_res.status_code == 303
+
+    # u3 tries to use u2's token -> blocked!
+    res = client.get(f"/proposal-access/{u2_token}", follow_redirects=False)
+    assert res.status_code == 403
+    # u3 also cannot directly access d1_id
+    assert client.get(f"/api/proposals/{d1_id}").status_code == 403
+
+
+def test_disabled_user_token_is_rejected(
+    access_env: tuple[TestClient, sessionmaker[Session], Settings],
+) -> None:
+    """If a recipient is later disabled, their proposal access token must stop working."""
+    client, factory, settings = access_env
+    _, u2, d1_id, _, _ = _seed_user_and_two_proposals(factory, settings)
+
+    with factory() as s:
+        u2_token, _ = create_proposal_access_token(
+            s, proposal_id=d1_id, owner_user_id=u2.id, settings=settings
+        )
+        db_u2 = s.query(TelegramUser).filter_by(id=u2.id).first()
+        assert db_u2 is not None
+        db_u2.status = TelegramUserStatus.disabled
+        s.commit()
+
+    res = client.get(f"/proposal-access/{u2_token}", follow_redirects=False)
+    assert res.status_code == 403

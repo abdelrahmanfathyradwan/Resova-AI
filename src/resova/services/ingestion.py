@@ -307,32 +307,10 @@ class IngestionService:
 
     def _get_active_recipients(self) -> list[int]:
         """Return list of chat IDs to notify: all active users + owner."""
-        recipients: list[int] = []
-        try:
-            from resova.db.models import TelegramUser, TelegramUserStatus
+        from resova.services.notifications import resolve_active_telegram_recipients
 
-            stmt = select(TelegramUser.telegram_chat_id).where(
-                TelegramUser.status == TelegramUserStatus.active
-            )
-            rows = self._session.execute(stmt).scalars().all()
-            recipients.extend(rows)
-        except Exception as exc:
-            logger.warning("Could not query active telegram users: %s", exc)
-
-        owner_id = self._settings.owner_chat_id
-        if owner_id is not None:
-            try:
-                from resova.db.repositories import TelegramUserRepository
-
-                repo = TelegramUserRepository(self._session)
-                repo.ensure_owner(owner_id)
-            except Exception as exc:
-                logger.warning("Could not auto-provision owner: %s", exc)
-
-            if owner_id not in recipients:
-                recipients.append(owner_id)
-
-        return recipients
+        users = resolve_active_telegram_recipients(self._session, self._settings)
+        return [u.telegram_chat_id for u in users]
 
     def _notify(self, project: Project, analysis: AnalysisResult) -> dict[str, Any]:
         """Send a Telegram notification for a scored project."""

@@ -22,8 +22,11 @@ from resova.db.models import (
     DraftStatus,
     Project,
     ProjectAnalysis,
+    ProposalAccessToken,
     ProposalDraft,
     ProposalEditorStatus,
+    TelegramUser,
+    TelegramUserStatus,
     UserProfessionalProfile,
 )
 from resova.utils.errors import AIError
@@ -228,7 +231,22 @@ class TechnicalProposalService:
         if draft is None:
             raise ValueError(f"Proposal draft {draft_id} not found")
         if draft.owner_user_id != owner_user_id:
-            raise PermissionError("You do not have access to this proposal draft")
+            user = self._session.query(TelegramUser).filter_by(id=owner_user_id).first()
+            has_token_access = (
+                user is not None
+                and user.status == TelegramUserStatus.active
+                and self._session.query(ProposalAccessToken)
+                .filter(
+                    ProposalAccessToken.proposal_id == draft.id,
+                    ProposalAccessToken.owner_user_id == owner_user_id,
+                    ProposalAccessToken.revoked.is_(False),
+                    ProposalAccessToken.expires_at > utcnow(),
+                )
+                .first()
+                is not None
+            )
+            if not has_token_access:
+                raise PermissionError("You do not have access to this proposal draft")
         return draft
 
     def list_project_proposals(

@@ -67,7 +67,7 @@ def verify_proposal_access_token(
         return None
 
     draft = session.query(ProposalDraft).filter_by(id=record.proposal_id).first()
-    if draft is None or draft.owner_user_id != record.owner_user_id:
+    if draft is None:
         return None
 
     user = session.query(TelegramUser).filter_by(id=record.owner_user_id).first()

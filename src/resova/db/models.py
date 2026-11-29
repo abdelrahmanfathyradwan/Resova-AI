@@ -442,3 +442,33 @@ class ProposalAccessToken(Base, TimestampMixin):
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
     revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ProposalNotification(Base, TimestampMixin):
+    """Per-recipient delivery tracking for technical proposal notifications."""
+
+    __tablename__ = "proposal_notifications"
+    __table_args__ = (
+        UniqueConstraint(
+            "draft_id",
+            "recipient_user_id",
+            name="uq_proposal_notification_draft_recipient",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    draft_id: Mapped[int] = mapped_column(
+        ForeignKey("proposal_drafts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    recipient_user_id: Mapped[int] = mapped_column(
+        ForeignKey("telegram_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    status: Mapped[NotificationStatus] = mapped_column(
+        _enum(NotificationStatus),
+        nullable=False,
+        default=NotificationStatus.pending,
+    )
+    telegram_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)

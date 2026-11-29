@@ -165,7 +165,9 @@ class TelegramNotifier:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._sent_project_ids: set[int] = set()
-        self._sent_proposal_draft_ids: set[int] = set()
+        # Key: (draft_id, chat_id) — allows the same draft to be sent to multiple recipients
+        # without blocking subsequent sends, while still preventing re-sends to the same chat.
+        self._sent_proposal_keys: set[tuple[int, int]] = set()
 
     @property
     def enabled(self) -> bool:
@@ -387,17 +389,25 @@ class TelegramNotifier:
         proposal_url: str,
         max_retries: int = 2,
     ) -> dict[str, Any]:
-        """Notify the proposal owner on Telegram with a direct link button.
+        """Notify an authorized recipient on Telegram with a direct link button.
 
-        Uses bounded retries and per-draft deduplication. Never exposes tokens.
+        Deduplication is keyed on ``(draft_id, chat_id)`` so the same draft can
+        be sent to multiple recipients (each with their own access URL) while
+        still preventing accidental double-sends to the same chat.
+        Never exposes tokens in log messages.
         """
         if not self._settings.enable_telegram or self._settings.telegram_bot_token is None:
             raise TelegramError("Telegram notifications are not configured")
         if chat_id <= 0:
             raise TelegramError("Invalid target Telegram chat_id")
 
-        if draft_id in self._sent_proposal_draft_ids:
-            logger.info("Skipping duplicate proposal notification for draft %d", draft_id)
+        dedup_key = (draft_id, chat_id)
+        if dedup_key in self._sent_proposal_keys:
+            logger.info(
+                "Skipping duplicate proposal notification for draft %d to chat_id %d",
+                draft_id,
+                chat_id,
+            )
             return {"sent": True, "message_id": None, "duplicate": True, "error": None}
 
         message = (
@@ -426,7 +436,7 @@ class TelegramNotifier:
                     reply_markup=reply_markup,
                     parse_mode=None,
                 )
-                self._sent_proposal_draft_ids.add(draft_id)
+                self._sent_proposal_keys.add(dedup_key)
                 return {
                     "sent": True,
                     "message_id": res.get("message_id"),
@@ -436,10 +446,11 @@ class TelegramNotifier:
             except TelegramError as exc:
                 last_error = str(exc)
                 logger.warning(
-                    "Attempt %d/%d failed sending proposal notification for draft %d: %s",
+                    "Attempt %d/%d failed sending proposal notification for draft %d to %d: %s",
                     attempt + 1,
                     max_retries + 1,
                     draft_id,
+                    chat_id,
                     last_error,
                 )
 

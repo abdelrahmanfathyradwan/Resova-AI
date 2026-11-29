@@ -32,6 +32,7 @@ EXPECTED_TABLES = {
     "user_actions",
     "proposal_drafts",
     "proposal_access_tokens",
+    "proposal_notifications",
     "auto_proposal_jobs",
     "sync_logs",
     "user_profile",
