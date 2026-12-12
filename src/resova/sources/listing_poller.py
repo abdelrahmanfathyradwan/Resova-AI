@@ -223,9 +223,11 @@ class _KhamsatParser:
         projects: list[RawProject] = []
         seen_ids: set[str] = set()
 
-        # Tier 1: Detailed row/card extraction
-        for row in soup.select("tr.request-row, div.request-card, tr.forum_post"):
-            link = row.select_one("a.title, h3 a, a[href*='/community/requests/']")
+        # Tier 1: Detailed row/card extraction (supports modern div.row-body & legacy selectors)
+        for row in soup.select("div.row-body, tr.request-row, div.request-card, tr.forum_post"):
+            link = row.select_one(
+                "h3.row-name a, a.title, h3 a, a[href*='/community/requests/']"
+            )
             if not link:
                 link = row.select_one("a[href*='/requests/'], a[href*='/community/']")
             if not link or not (href := link.get("href")):
@@ -245,6 +247,8 @@ class _KhamsatParser:
                             break
 
             if external_id:
+                if external_id in seen_ids:
+                    continue
                 seen_ids.add(external_id)
 
             title = link.get_text(strip=True) or None
@@ -258,19 +262,68 @@ class _KhamsatParser:
             published_at = None
             last_activity_at = None
 
-            for span in row.select("span[title], li span"):
-                txt = span.get_text(strip=True)
-                title_attr = span.get("title")
-                if "آخر تفاعل" in txt:
-                    if title_attr:
-                        last_activity_at = _parse_khamsat_date(str(title_attr))
-                    if not last_activity_at:
-                        last_activity_at = _parse_relative_arabic_date(txt)
-                elif "منذ" in txt and not published_at:
-                    if title_attr:
-                        published_at = _parse_khamsat_date(str(title_attr))
+            # Modern Khamsat layout: <span class="when-wide"><time datetime="...">
+            # and <span class="when-narrow">آخر تفاعل <time datetime="...">
+            wide_time = row.select_one("span.when-wide time")
+            if wide_time:
+                dt_attr = wide_time.get("datetime") or wide_time.get("title")
+                if dt_attr:
+                    published_at = _parse_mostaql_date(str(dt_attr)) or _parse_khamsat_date(
+                        str(dt_attr)
+                    )
+                if not published_at:
+                    published_at = _parse_relative_arabic_date(wide_time.get_text(strip=True))
+
+            narrow_time = row.select_one("span.when-narrow time")
+            if narrow_time:
+                dt_attr = narrow_time.get("datetime") or narrow_time.get("title")
+                if dt_attr:
+                    last_activity_at = _parse_mostaql_date(str(dt_attr)) or _parse_khamsat_date(
+                        str(dt_attr)
+                    )
+                if not last_activity_at:
+                    last_activity_at = _parse_relative_arabic_date(
+                        narrow_time.get_text(strip=True)
+                    )
+
+            # Generic <time[datetime]> fallback inside row if wide_time wasn't present
+            if not published_at:
+                for time_el in row.select("time[datetime], time[title], time"):
+                    parent_txt = time_el.parent.get_text(strip=True) if time_el.parent else ""
+                    if "آخر تفاعل" in parent_txt:
+                        continue
+                    dt_attr = time_el.get("datetime") or time_el.get("title")
+                    if dt_attr:
+                        published_at = _parse_mostaql_date(str(dt_attr)) or _parse_khamsat_date(
+                            str(dt_attr)
+                        )
                     if not published_at:
-                        published_at = _parse_relative_arabic_date(txt)
+                        published_at = _parse_relative_arabic_date(time_el.get_text(strip=True))
+                    if published_at:
+                        break
+
+            # Legacy span[title] / li span fallback
+            if not published_at or not last_activity_at:
+                for span in row.select("span[title], li span"):
+                    txt = span.get_text(strip=True)
+                    title_attr = span.get("title")
+                    if "آخر تفاعل" in txt and not last_activity_at:
+                        if title_attr:
+                            last_activity_at = _parse_khamsat_date(str(title_attr))
+                        if not last_activity_at:
+                            last_activity_at = _parse_relative_arabic_date(txt)
+                    elif "منذ" in txt and not published_at:
+                        if title_attr:
+                            published_at = _parse_khamsat_date(str(title_attr))
+                        if not published_at:
+                            published_at = _parse_relative_arabic_date(txt)
+
+            comments_count: int | None = None
+            replies_num = row.select_one("a.keep b.num, a[href*='#replies'] b.num")
+            if replies_num:
+                num_txt = replies_num.get_text(strip=True)
+                if num_txt.isdigit():
+                    comments_count = int(num_txt)
 
             href_str = str(href).strip()
             if href_str.startswith("/"):
@@ -289,7 +342,11 @@ class _KhamsatParser:
                     external_id=external_id,
                     published_at=published_at,
                     last_activity_at=last_activity_at,
-                    extras={"category": category, "platform": Platform.khamsat},
+                    extras={
+                        "category": category,
+                        "platform": Platform.khamsat,
+                        "comments_count": comments_count,
+                    },
                 )
             )
 
@@ -583,6 +640,7 @@ class ListingPoller(BaseSource):
             description=raw.description,
             category=raw.extras.get("category"),
             source_section=source_section,
+            comments_count=raw.extras.get("comments_count"),
             published_at=raw.published_at,
             last_activity_at=raw.last_activity_at,
         )

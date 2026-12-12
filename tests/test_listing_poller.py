@@ -452,3 +452,87 @@ def test_page_reordering_and_moving_pages_does_not_duplicate() -> None:
     state["cycle"] = 2
     new_items = poller.fetch_new()
     assert len(new_items) == 0
+
+
+def test_khamsat_modern_row_body_extracts_dates_and_comments() -> None:
+    """Modern Khamsat HTML (div.row-body + time[datetime]) populates published_at & comments."""
+    from datetime import datetime, timedelta
+
+    from resova.db.base import utcnow
+
+    recent_dt = (utcnow() - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_dt = (utcnow() - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    act_dt = (utcnow() - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    html = f"""
+    <div class="row-body">
+      <h3 class="row-name topic-title">
+        <a href="/community/requests/802200-autocad-hvac-design">
+          مطلوب تصميم مخططات تكييف HVAC أوتوكاد
+        </a>
+      </h3>
+      <p class="meta">
+        <a class="user-link"><bdi>أحمد</bdi></a>
+        <span class="when-wide">
+          <time datetime="{recent_dt}">منذ ساعة</time>
+        </span>
+        <span class="when-narrow">
+          آخر تفاعل
+          <time datetime="{act_dt}">منذ 5 دقائق</time>
+        </span>
+        <a class="keep" href="/community/requests/802200-autocad-hvac-design#replies">
+          <b class="num">2</b> تعليقات
+        </a>
+      </p>
+    </div>
+    <div class="row-body">
+      <h3 class="row-name topic-title">
+        <a href="/community/requests/801999-old-bumped-topic">
+          مشروع قديم مرفوع بالتعليقات
+        </a>
+      </h3>
+      <p class="meta">
+        <span class="when-wide">
+          <time datetime="{old_dt}">منذ 5 أيام</time>
+        </span>
+        <span class="when-narrow">
+          آخر تفاعل
+          <time datetime="{act_dt}">منذ 5 دقائق</time>
+        </span>
+        <a class="keep" href="/community/requests/801999-old-bumped-topic#replies">
+          <b class="num">45</b> تعليقات
+        </a>
+      </p>
+    </div>
+    """
+
+    projects = _KhamsatParser.parse(html)
+    assert len(projects) == 2
+
+    fresh = projects[0]
+    assert fresh.external_id == "802200"
+    assert fresh.title == "مطلوب تصميم مخططات تكييف HVAC أوتوكاد"
+    assert isinstance(fresh.published_at, datetime)
+    assert isinstance(fresh.last_activity_at, datetime)
+    assert fresh.extras.get("comments_count") == 2
+
+    poller = ListingPoller(
+        Settings(
+            _env_file=None,
+            enable_email_ingestion=False,
+            enable_ai_analysis=False,
+            enable_telegram=False,
+            enable_listing_poller=False,
+        )
+    )
+    upsert = poller.normalize(fresh)
+    assert upsert is not None
+    assert upsert.published_at == fresh.published_at
+    assert upsert.last_activity_at == fresh.last_activity_at
+    assert upsert.comments_count == 2
+
+    bumped = projects[1]
+    assert bumped.external_id == "801999"
+    assert bumped.published_at is not None
+    assert (utcnow() - bumped.published_at).total_seconds() > 48 * 3600
+    assert bumped.extras.get("comments_count") == 45
